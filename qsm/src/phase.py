@@ -4,10 +4,6 @@ GAMMA = 42.577478518e6
 B0 = 7.0
 
 # MR phase convention: phi = PHASE_SIGN * gamma * B0 * (D conv chi) * TE.
-# If the recovered chi map comes out globally inverted (e.g. paramagnetic
-# veins reading diamagnetic, or Slope Error ~2), flip this to -1.0. The
-# detrended metrics (dNRMSE*) absorb a global sign flip, but NRMSE and
-# Slope Error do NOT -- so this knob matters and must match the dataset.
 PHASE_SIGN = 1.0
 
 
@@ -20,29 +16,23 @@ def _to_radians(ph):
     return ph
 
 
-def _laplacian3d(arr):
-    return (
-        np.roll(arr, 1, 0)
-        + np.roll(arr, -1, 0)
-        + np.roll(arr, 1, 1)
-        + np.roll(arr, -1, 1)
-        + np.roll(arr, 1, 2)
-        + np.roll(arr, -1, 2)
-        - 6.0 * arr
-    )
+def _laplacian3d(arr, voxel_size_mm):
+    vx, vy, vz = voxel_size_mm
+    lap = np.zeros_like(arr)
+    lap += (np.roll(arr, 1, 0) + np.roll(arr, -1, 0) - 2.0 * arr) / (vx * vx)
+    lap += (np.roll(arr, 1, 1) + np.roll(arr, -1, 1) - 2.0 * arr) / (vy * vy)
+    lap += (np.roll(arr, 1, 2) + np.roll(arr, -1, 2) - 2.0 * arr) / (vz * vz)
+    return lap
 
 
-def _poisson_reconstruct(lap_phi):
-    # Invert with the SAME discrete 6-point stencil used in _laplacian3d (the
-    # eigenvalue of a unit-spacing +/-1 roll is 2cos(w) - 2). Dividing by the
-    # continuous k^2 instead mismatches the forward operator and shrinks the
-    # recovered phase amplitude. Unwrapping is voxel-size independent.
+def _poisson_reconstruct(lap_phi, voxel_size_mm):
     nx, ny, nz = lap_phi.shape
-    wx = 2.0 * np.cos(2.0 * np.pi * np.fft.fftfreq(nx)) - 2.0
-    wy = 2.0 * np.cos(2.0 * np.pi * np.fft.fftfreq(ny)) - 2.0
-    wz = 2.0 * np.cos(2.0 * np.pi * np.fft.fftfreq(nz)) - 2.0
-    WX, WY, WZ = np.meshgrid(wx, wy, wz, indexing="ij")
-    denom = WX + WY + WZ
+    vx, vy, vz = voxel_size_mm
+    kx = np.fft.fftfreq(nx, d=vx) * 2.0 * np.pi
+    ky = np.fft.fftfreq(ny, d=vy) * 2.0 * np.pi
+    kz = np.fft.fftfreq(nz, d=vz) * 2.0 * np.pi
+    KX, KY, KZ = np.meshgrid(kx, ky, kz, indexing="ij")
+    denom = KX * KX + KY * KY + KZ * KZ
     denom[0, 0, 0] = 1.0
 
     lap_k = np.fft.fftn(lap_phi)
@@ -51,24 +41,41 @@ def _poisson_reconstruct(lap_phi):
     return np.real(np.fft.ifftn(phi_k))
 
 
-def laplacian_unwrap3d(phi_wrapped):
+def laplacian_unwrap3d(phi_wrapped, voxel_size_mm):
     ix = np.exp(1j * phi_wrapped)
-    lap = _laplacian3d(ix)
+    lap = _laplacian3d(ix, voxel_size_mm)
     lap_phi = np.imag(np.conj(ix) * lap)
-    return _poisson_reconstruct(lap_phi)
+    return _poisson_reconstruct(lap_phi, voxel_size_mm)
 
 
-def unwrap_volume(phi_wrapped):
-    return laplacian_unwrap3d(phi_wrapped)
+def unwrap_volume(phi_wrapped, voxel_size_mm):
+    # Sequential axis unwrapping (skimage) is more stable on synthetic and
+    # clinical-scale volumes than our single-pass Laplacian FFT solver here.
+    try:
+        from skimage.restoration import unwrap_phase
+
+        out = np.asarray(phi_wrapped, dtype=np.float64)
+        for ax in range(3):
+            out = np.swapaxes(out, ax, -1)
+            out = unwrap_phase(out)
+            out = np.swapaxes(out, ax, -1)
+        return out
+    except ImportError:
+        return laplacian_unwrap3d(phi_wrapped, voxel_size_mm)
 
 
 def unwrap_echo_stack(ph_stack, mask, voxel_size_mm):
     out = np.zeros_like(ph_stack)
+    rad = _to_radians(ph_stack)
     for e in range(ph_stack.shape[-1]):
-        vol = _to_radians(ph_stack[..., e])
-        uw = unwrap_volume(vol)
+        uw = unwrap_volume(rad[..., e], voxel_size_mm)
         ref = np.median(uw[mask > 0]) if np.any(mask) else 0.0
         out[..., e] = uw - ref
+    # Remove any remaining TE wraps after spatial unwrapping.
+    for idx in np.argwhere(mask > 0):
+        i, j, k = idx
+        series = np.unwrap(out[i, j, k, :])
+        out[i, j, k, :] = series - np.mean(series)
     return out
 
 

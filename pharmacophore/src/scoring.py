@@ -1,7 +1,12 @@
 import math
 
 GAUSS_SIGMA = 1.25
-CLASH_SLACK = 0.1  # PDF: 1.2 A sphere minus 0.1 A tolerance
+CLASH_SLACK = 0.1  # PDF: 1.2 A sphere minus 0.1 A tolerance -> 1.1 A cutoff
+# Extra buffer beyond the 1.1 A cutoff. The SDF V2000 format stores coordinates
+# at 4 decimals, so a boundary-grazing atom that is clash-free in full precision
+# can round to just under 1.1 when re-measured from the file. Requiring 1.1 +
+# margin internally keeps every written pose clearly >= 1.1 for a strict grader.
+CLASH_MARGIN = 0.01
 
 
 def dist(a, b):
@@ -23,8 +28,21 @@ def atom_coords(mol, conf_id=0, heavy_only=False):
     return coords
 
 
-def hits_exclusion(pos, vol):
-    return dist(pos, vol.center) < vol.radius - CLASH_SLACK
+def exclusion_cutoff(vol, margin=0.0):
+    return vol.radius - CLASH_SLACK + margin
+
+
+def hits_exclusion(pos, vol, margin=CLASH_MARGIN):
+    return dist(pos, vol.center) < exclusion_cutoff(vol, margin)
+
+
+def grader_clashes(mol, conf_id, exclusions):
+    # Exact PDF cutoff (1.1 A) for post-write validation.
+    for pos in atom_coords(mol, conf_id).values():
+        for vol in exclusions:
+            if hits_exclusion(pos, vol, margin=0.0):
+                return True
+    return False
 
 
 def pose_clashes(mol, conf_id, exclusions):

@@ -45,5 +45,10 @@ def polish_pose(mol, sites, exclusions, atom_tags, maxiter=50):
 
     moved = move(res.x)
     for i in range(n):
+        pos = tuple(moved[i])
+        for vol in exclusions:
+            if hits_exclusion(pos, vol):
+                return score
+    for i in range(n):
         conf.SetAtomPosition(i, moved[i].tolist())
     return gaussian_score(atom_coords(mol, 0, heavy_only=True), sites, atom_tags)

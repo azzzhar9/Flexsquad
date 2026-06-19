@@ -65,6 +65,10 @@ def build():
     chi[16:28, 16:28, 12:20] = -0.9e-6
     labels[16:28, 16:28, 12:20] = 20
 
+    # Blood vessel surrogate (label 4) for dNRMSE_Blood in evaluate.py.
+    chi[8:10, 8:40, 8:28] = 0.30e-6
+    labels[8:10, 8:40, 8:28] = 4
+
     local = forward_field(chi, VOX) * brain
     background = 0.25e-6 * (xx + 0.5 * yy + zz * zz)  # smooth, removed by V-SHARP
     total_field = local + background

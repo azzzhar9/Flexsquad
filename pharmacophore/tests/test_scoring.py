@@ -4,7 +4,14 @@ import unittest
 from rdkit import Chem
 from rdkit.Chem import AllChem
 
-from src.scoring import GAUSS_SIGMA, gaussian_score, pose_clashes
+from src.scoring import (
+    CLASH_MARGIN,
+    GAUSS_SIGMA,
+    gaussian_score,
+    grader_clashes,
+    hits_exclusion,
+    pose_clashes,
+)
 from src.targets import Exclusion, Site
 
 
@@ -38,6 +45,12 @@ class ScoringTests(unittest.TestCase):
         AllChem.EmbedMolecule(mol, randomSeed=1)
         exclusions = [Exclusion(0.0, 0.0, 0.0, 1.2)]
         self.assertTrue(pose_clashes(mol, 0, exclusions))
+
+    def test_internal_margin_stricter_than_grader(self):
+        vol = Exclusion(0.0, 0.0, 0.0, 1.2)
+        pos = (1.105, 0.0, 0.0)
+        self.assertFalse(hits_exclusion(pos, vol, margin=0.0))
+        self.assertTrue(hits_exclusion(pos, vol, margin=CLASH_MARGIN))
 
     def test_pose_clashes_clear_when_far(self):
         mol = Chem.MolFromSmiles("C")

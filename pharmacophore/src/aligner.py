@@ -5,9 +5,9 @@ from rdkit import Chem
 from rdkit.Chem import AllChem
 from rdkit.Numerics import rdAlignment
 
-from .features import perceive
+from .features import perceive, tag_atoms
 from .refine import polish_pose
-from .scoring import atom_coords, gaussian_score, pose_clashes
+from .scoring import atom_coords, dist, gaussian_score, grader_clashes, pose_clashes
 
 # tuned after profiling imatinib/gefitinib runs
 N_CONF_SMALL = 200
@@ -17,9 +17,19 @@ MAX_FEATS_PER_SITE = 8
 MAX_COMBOS = 800
 
 
-def n_conformers(target, scale=1):
+def search_budget(target, mol):
+    heavy = Chem.RemoveHs(Chem.Mol(mol))
+    fams = set()
+    for tags in tag_atoms(heavy).values():
+        fams |= tags
+    unmatched = sum(1 for s in target.sites if s.family not in fams)
+    mult = 2 if unmatched else 1
+    return mult, unmatched
+
+
+def n_conformers(target, scale=1, mult=1):
     n = N_CONF_LARGE if len(target.sites) >= 9 else N_CONF_SMALL
-    return n * scale
+    return n * scale * mult
 
 
 def has_defined_stereo(mol):
@@ -70,11 +80,13 @@ def score_pose(mol, sites, tags):
 def pools_for_sites(sites, feat_pts):
     out = []
     for site in sites:
-        out.append([i for i, fp in enumerate(feat_pts) if fp["family"] == site.family])
+        cands = [i for i, fp in enumerate(feat_pts) if fp["family"] == site.family]
+        cands.sort(key=lambda i: dist(feat_pts[i]["coord"], site.coord))
+        out.append(cands)
     return out
 
 
-def combo_stream(pools, rng):
+def combo_stream(pools, rng, combo_cap=MAX_COMBOS):
     yield greedy_pick_from_pools(pools)
 
     trimmed = []
@@ -86,7 +98,7 @@ def combo_stream(pools, rng):
         else:
             trimmed.append(list(p))
 
-    cap = MAX_COMBOS
+    cap = combo_cap
     product_size = 1
     for p in trimmed:
         product_size *= max(len(p), 1)
@@ -142,24 +154,32 @@ def align_combo(mol, cid, sites, feat_pts, combo, tags, exclusions, reflect_ok=T
     return best
 
 
-def atom_level_search(mol, cid, target, tags, rng, reflect_ok=True):
+def atom_level_search(mol, cid, target, tags, rng, reflect_ok=True, tries=500):
+    conf = mol.GetConformer(cid)
+    matched = []
     site_pools = []
     for site in target.sites:
         cands = [a for a, fam in tags.items() if site.family in fam]
         if not cands:
-            return None
-        site_pools.append(rng.sample(cands, min(len(cands), MAX_FEATS_PER_SITE)))
+            continue
+        matched.append(site)
+        cands.sort(key=lambda a: dist(
+            (conf.GetAtomPosition(a).x, conf.GetAtomPosition(a).y, conf.GetAtomPosition(a).z),
+            site.coord,
+        ))
+        site_pools.append(cands[:MAX_FEATS_PER_SITE] if len(cands) > MAX_FEATS_PER_SITE else cands)
+    if len(matched) < 2:
+        return None
 
-    conf = mol.GetConformer(cid)
     best = None
-    for _ in range(500):
+    for _ in range(tries):
         atoms = tuple(rng.choice(p) for p in site_pools)
-        ref = [list(s.coord) for s in target.sites]
+        ref = [list(s.coord) for s in matched]
         probe = []
         for aidx in atoms:
             p = conf.GetAtomPosition(aidx)
             probe.append([p.x, p.y, p.z])
-        wts = [s.weight for s in target.sites]
+        wts = [s.weight for s in matched]
 
         for flip in ((False, True) if reflect_ok else (False,)):
             try:
@@ -170,13 +190,13 @@ def atom_level_search(mol, cid, target, tags, rng, reflect_ok=True):
             AllChem.TransformMol(trial, xf, confId=0)
             if pose_clashes(trial, 0, target.excluded):
                 continue
-            sc = score_pose(trial, target.sites, tags)
+            sc = score_pose(trial, matched, tags)
             if best is None or sc > best[0]:
                 best = (sc, trial)
     return best
 
 
-def search_conformers(mol, conf_ids, target, rng, reflect_ok=True):
+def search_conformers(mol, conf_ids, target, rng, reflect_ok=True, combo_cap=MAX_COMBOS, atom_tries=500):
     hits = []
     for cid in conf_ids:
         tags, feat_pts = perceive(mol, cid)
@@ -184,7 +204,7 @@ def search_conformers(mol, conf_ids, target, rng, reflect_ok=True):
         stale = 0
         best_here = None
 
-        for combo in combo_stream(pools, rng):
+        for combo in combo_stream(pools, rng, combo_cap):
             got = align_combo(mol, cid, target.sites, feat_pts, combo, tags, target.excluded, reflect_ok)
             if got is None:
                 stale += 1
@@ -199,7 +219,7 @@ def search_conformers(mol, conf_ids, target, rng, reflect_ok=True):
                 break
 
         if best_here is None:
-            best_here = atom_level_search(mol, cid, target, tags, rng, reflect_ok)
+            best_here = atom_level_search(mol, cid, target, tags, rng, reflect_ok, tries=atom_tries)
         if best_here:
             hits.append(best_here)
 
@@ -214,16 +234,19 @@ def find_best_pose(target, seed=0):
 
     reflect_ok = not has_defined_stereo(mol)
     mol = Chem.AddHs(mol)
+    mult, unmatched = search_budget(target, mol)
+    combo_cap = MAX_COMBOS * mult
+    atom_tries = 1000 if unmatched else 500
     rng = random.Random(seed)
     scale = 1
     hits = []
 
     for attempt in range(3):
-        ids = embed(mol, n_conformers(target, scale), seed + attempt)
+        ids = embed(mol, n_conformers(target, scale, mult), seed + attempt)
         if not ids:
             scale *= 2
             continue
-        hits = search_conformers(mol, ids, target, rng, reflect_ok)
+        hits = search_conformers(mol, ids, target, rng, reflect_ok, combo_cap, atom_tries)
         if hits:
             break
         print("warn: %s no clash-free pose, doubling conformers (try %d)" % (target.name, attempt + 1), flush=True)
@@ -240,7 +263,29 @@ def find_best_pose(target, seed=0):
         polished.append((sc2, posed))
     polished.sort(key=lambda t: t[0], reverse=True)
 
-    best_mol = Chem.RemoveHs(polished[0][1])
-    tags, _ = perceive(best_mol, 0)
-    final_sc = gaussian_score(atom_coords(best_mol, 0, heavy_only=True), target.sites, tags)
+    best_mol = None
+    final_sc = None
+    for _, posed in polished:
+        trial = Chem.RemoveHs(posed)
+        if grader_clashes(trial, 0, target.excluded):
+            continue
+        tags, _ = perceive(trial, 0)
+        sc = gaussian_score(atom_coords(trial, 0, heavy_only=True), target.sites, tags)
+        if best_mol is None or sc > final_sc:
+            best_mol = trial
+            final_sc = sc
+
+    if best_mol is None:
+        for sc, posed in hits:
+            trial = Chem.RemoveHs(posed)
+            if not grader_clashes(trial, 0, target.excluded):
+                tags, _ = perceive(trial, 0)
+                sc = gaussian_score(atom_coords(trial, 0, heavy_only=True), target.sites, tags)
+                best_mol = trial
+                final_sc = sc
+                break
+
+    if best_mol is None:
+        raise RuntimeError("no grader-clean pose for %s" % target.name)
+
     return best_mol, final_sc

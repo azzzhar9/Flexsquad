@@ -29,12 +29,14 @@ def main():
 
         rows.append({
             "name": tgt.name, "smiles": tgt.smiles, "mol": mol, "score": sc,
-            "possible": possible, "ceiling": ceiling, "percent": pct,
+            "possible": possible, "ceiling": ceiling,
+            "percent": pct, "percent_ceiling": pct_ceiling,
+            "excluded": tgt.excluded,
         })
         print("  score=%.4f  possible=%.4f (%.1f%%)  matchable_ceiling=%.4f (%.1f%%)"
               % (sc, possible, pct, ceiling, pct_ceiling), flush=True)
 
-    write_poses(opath, rows)
+    write_poses(opath, rows, {r["name"]: r["excluded"] for r in rows})
     print("wrote %d poses -> %s" % (len(rows), opath), flush=True)
 
 

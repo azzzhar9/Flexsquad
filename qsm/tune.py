@@ -20,8 +20,8 @@ from src import star_qsm
 from src.main import run
 from src.metrics import dnrmse, nrmse
 
-LAM1_GRID = [2e-4, 5e-4, 1e-3]
-LAM2_GRID = [2e-5, 5e-5, 1e-4]
+LAM1_GRID = [1e-9, 1e-8, 1e-7]
+LAM2_GRID = [1e-10, 1e-9, 1e-8]
 CUT_GRID = [0.4, 0.5, 0.6]
 
 
